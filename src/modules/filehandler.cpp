@@ -363,6 +363,8 @@ void saveCalibrationDataToJSON(){
   calDataDoc["gyroOffsetY"] = String(caldata.gyroOffsetY);
   calDataDoc["gyroOffsetZ"] = String(caldata.gyroOffsetZ);
   calDataDoc["compassOffset"] = String(caldata.compassOffset);
+  JsonArray softIron = calDataDoc["magSoftIron"].to<JsonArray>();
+  for (float value : caldata.magSoftIron) softIron.add(value);
 }
 
 // Saves the configuration to a file
@@ -397,6 +399,10 @@ void putJSONCalibrationDataInMemory() {
   caldata.accelOffsetY = calDataDoc["accelOffsetY"].as<float>();
   caldata.accelOffsetZ = calDataDoc["accelOffsetZ"].as<float>();
   caldata.accelRadius  = calDataDoc["accelRadius"].as<float>(); 
+  JsonArrayConst softIron = calDataDoc["magSoftIron"].as<JsonArrayConst>();
+  if (softIron.size() == 9) {
+    for (size_t i = 0; i < 9; ++i) caldata.magSoftIron[i] = softIron[i].as<float>();
+  }
 }
 
 // Loads the calibration data from a file

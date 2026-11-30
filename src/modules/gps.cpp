@@ -1,4 +1,5 @@
 #include "gps.h"
+#include "compassmath.h"
 
 extern TinyGPSPlus gps;
 extern int hours;
@@ -7,13 +8,13 @@ extern int secs;
 extern String GPSTimeMinsSecs;
 extern String GPSTimeMins;
 extern String GPSDate;
-extern float flCurrentLat;
-extern float flCurrentLon;
+extern double flCurrentLat;
+extern double flCurrentLon;
 extern int day;
 extern int month;
 extern int year;
 extern int GPSFix;
-extern int GPSFixAccepted;
+extern bool GPSFixAccepted;
 
 extern Config config;
 extern SensorData sensorData;
@@ -81,25 +82,18 @@ void getGPSData(){
     flCurrentLon = gps.location.lng();
 }
 
-unsigned long distance2waypoint(float waypoint_latt, float waypoint_long){ 
+unsigned long distance2waypoint(double waypoint_latt, double waypoint_long){
   unsigned long distanceToWaypoint = (unsigned long)TinyGPSPlus::distanceBetween(sensorData.ownLat,sensorData.ownLon,waypoint_latt,waypoint_long);
   return distanceToWaypoint;
 }
 
-float coarse2waypoint(float waypoint_latt, float waypoint_long){
+float coarse2waypoint(double waypoint_latt, double waypoint_long){
   float coarseToWaypoint = TinyGPSPlus::courseTo(sensorData.ownLat,sensorData.ownLon,waypoint_latt,waypoint_long);
   return coarseToWaypoint;
 }
 
 float CalcRelHeading(float compforheading,float coarseforWaypoint){
-  float relativeHeading;
-  if (coarseforWaypoint > compforheading){   
-    relativeHeading = coarseforWaypoint - compforheading;
-  }
-  else{
-    relativeHeading = 360.0 - compforheading + coarseforWaypoint;
-  }
-  return relativeHeading;
+  return CompassMath::normalize(coarseforWaypoint - compforheading);
 }
 
 // void checkGPSFix(){

@@ -6,6 +6,10 @@
 #include "../structs/sensordata.h"
 
 void setupTAK();
+bool startTAKService();
+void requestTAKAutoConnect();
+bool tryLockTAK();
+void unlockTAK();
 void getTAKConfig(JsonDocument &doc);
 void getTAKStatus(JsonDocument &doc);
 void getTAKCertDiagnostics(JsonDocument &doc);

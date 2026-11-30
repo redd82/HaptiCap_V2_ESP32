@@ -1,4 +1,5 @@
 #include "compass.h"
+#include "compassmath.h"
 
 // global objects and variables
 extern SF fusion;
@@ -12,6 +13,7 @@ extern float deltat;
 extern bool magnetometerCalibrated;
 extern bool compassCalibrated;
 extern float compassheading;
+extern Config config;
 
 // local objects and variables
 Adafruit_Sensor_Calibration_EEPROM cal; 
@@ -72,6 +74,10 @@ unsigned long millisOld;
 // At ~100 ms call period, 0.12 gives roughly a 700 ms time constant.
 static const float HEADING_ALPHA = 0.12f;
 static float filteredHeading = -1.0f;   // negative = uninitialized sentinel
+static float lastMagneticHeading = 0.0f;
+static bool haveMagneticHeading = false;
+static unsigned long lastMagneticHeadingMs = 0;
+static portMUX_TYPE compassHeadingMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Wraparound-safe exponential moving average for circular angles.
 static float headingLowPass(float newVal) {
@@ -190,7 +196,7 @@ void plotterDataGyroAccelMag(){
   delay(100);
 }
 
-void calibrateMagHardIron(){
+bool calibrateMagHardIron(){
   // Re-init magnetometer right before calibration to ensure it is in continuous mode.
   setupLis3md();
   Serial.println(F("Move the sensor in a figure 8 until done!"));
@@ -273,11 +279,19 @@ void calibrateMagHardIron(){
     i++;    
     delay(10); 
   }
+  if (!isfinite(magData.mid_x) || !isfinite(magData.mid_y) || !isfinite(magData.mid_z) ||
+      magData.max_x - magData.min_x < 5.0f ||
+      magData.max_y - magData.min_y < 5.0f ||
+      magData.max_z - magData.min_z < 5.0f) {
+    Serial.println(F("Magnetometer calibration failed: insufficient movement on one or more axes"));
+    return false;
+  }
   caldata.magOffsetX = magData.mid_x;
   caldata.magOffsetY = magData.mid_y;
   caldata.magOffsetZ = magData.mid_z;
   Serial.println(F("Magneto hard iron calibration done!"));
     delay(3000);
+  return true;
 }
 
 void calibrateGyroHardIron(){
@@ -355,15 +369,24 @@ void compassSetup(){
 
 bool calibrateCompass(){
   if(!caldata.compassCalibrated){
-    calibrateMagHardIron();
+    if (!calibrateMagHardIron()) {
+      Serial.println(F("Compass calibration not saved"));
+      return false;
+    }
     calibrateGyroHardIron();
     caldata.compassCalibrated = true;
     saveCalibrationDataToJSON();
     saveCalibrationData(LittleFS, (jsonDir + fileCalDataJSON).c_str(), caldata);
+    fusion = SF();
+    millisOld = millis();
+    portENTER_CRITICAL(&compassHeadingMux);
+    filteredHeading = -1.0f;
+    haveMagneticHeading = false;
+    portEXIT_CRITICAL(&compassHeadingMux);
   } else {
     Serial.println(F("Compass calibration skipped (compassCalibrated=true)"));
   }
-  return false;
+  return true;
 }
 
 void readMag(){
@@ -378,19 +401,20 @@ void readAccel(){
   // accel_event is populated together with gyro in readGyro()
 }
 
-static float normalize360(float angleDeg) {
-  while (angleDeg < 0.0f) angleDeg += 360.0f;
-  while (angleDeg >= 360.0f) angleDeg -= 360.0f;
-  return angleDeg;
-}
-
 float setCompassNorth() {
-    // Read current heading with existing calibration and use it to rotate
-    // the offset so the present direction becomes 0° (North).
-    float currentHeading = readCompass();
-    caldata.compassOffset = normalize360(caldata.compassOffset - currentHeading);
+    const unsigned long now = millis();
+    portENTER_CRITICAL(&compassHeadingMux);
+    if (!haveMagneticHeading || now - lastMagneticHeadingMs > 5000 ||
+        !isfinite(config.declAngleRad)) {
+        portEXIT_CRITICAL(&compassHeadingMux);
+        Serial.println(F("Set North failed: no valid compass reading"));
+        return NAN;
+    }
+    caldata.compassOffset = CompassMath::normalize(-lastMagneticHeading);
     filteredHeading = -1.0f;
-    compassheading = readCompass();
+    compassheading = CompassMath::trueHeading(lastMagneticHeading, caldata.compassOffset,
+                                             config.declAngleRad);
+    portEXIT_CRITICAL(&compassHeadingMux);
 
     Serial.print(F("Set North applied. New compassOffset="));
     Serial.println(caldata.compassOffset, 4);
@@ -408,7 +432,13 @@ float readCompass() {
     unsigned long now = millis();
     dt = (now - millisOld) * 0.001f;
     millisOld = now;
-    if (dt <= 0.0f || dt > 1.0f) dt = 0.01f;
+    if (dt <= 0.0f || dt > 1.0f) {
+      fusion = SF();
+      portENTER_CRITICAL(&compassHeadingMux);
+      filteredHeading = -1.0f;
+      portEXIT_CRITICAL(&compassHeadingMux);
+      dt = 0.01f;
+    }
 
     // ── 3. Gyro: subtract zero-rate bias (rad/s) ─────────────────────────────
     gx = gyro_event.gyro.x - caldata.gyroOffsetX;
@@ -435,6 +465,15 @@ float readCompass() {
     my = caldata.magSoftIron[3]*mx_raw + caldata.magSoftIron[4]*my_raw + caldata.magSoftIron[5]*mz_raw;
     mz = caldata.magSoftIron[6]*mx_raw + caldata.magSoftIron[7]*my_raw + caldata.magSoftIron[8]*mz_raw;
 
+    if (!isfinite(gx) || !isfinite(gy) || !isfinite(gz) ||
+        !isfinite(ax) || !isfinite(ay) || !isfinite(az) ||
+        !isfinite(mx) || !isfinite(my) || !isfinite(mz) ||
+        ax * ax + ay * ay + az * az < 1e-6f ||
+        mx * mx + my * my + mz * mz < 1e-6f) {
+      Serial.println(F("Compass: invalid sensor sample; retaining last heading"));
+      return compassheading;
+    }
+
     // ── 6. Mahony AHRS: fuse gyro + accel + mag ──────────────────────────────
     // Produces a stable quaternion-tracked orientation referenced to mag north.
     fusion.MahonyUpdate(gx, gy, gz, ax, ay, az, mx, my, mz, dt);
@@ -442,27 +481,25 @@ float readCompass() {
     // ── 7. Tilt-compensated heading from fused pitch/roll + corrected mag ─────
     // Using the geometric formulation keeps heading independent of the filter's
     // yaw initialisation; pitch/roll stabilise after ~1-2 seconds.
-    float pitchRad = fusion.getPitch() * (float)DEG_2_RAD;
-    float rollRad  = fusion.getRoll()  * (float)DEG_2_RAD;
-
-    float cosPitch = cosf(pitchRad);
-    float sinPitch = sinf(pitchRad);
-    float cosRoll  = cosf(rollRad);
-    float sinRoll  = sinf(rollRad);
-
-    // Project the corrected mag vector into the horizontal plane.
-    Xm =  mx * cosPitch + mz * sinPitch;
-    Ym =  mx * sinRoll * sinPitch + my * cosRoll - mz * sinRoll * cosPitch;
-
-    // Use right-handed heading sign so clockwise rotation increases degrees.
-    psi = atan2f(Ym, Xm) * (180.0f / M_PI);
-
-    // ── 8. Apply declination offset and normalise to [0, 360) ────────────────
-    psi += caldata.compassOffset;
-    if      (psi <   0.0f) psi += 360.0f;
-    else if (psi >= 360.0f) psi -= 360.0f;
-
-    // ── 9. Smooth output to suppress high-frequency jitter ───────────────────
+    float magneticHeading;
+    const float rollRad = fusion.getRollRadians();
+    const float pitchRad = fusion.getPitchRadians();
+    if (!isfinite(rollRad) || !isfinite(pitchRad)) {
+      fusion = SF();
+      Serial.println(F("Compass: invalid fusion attitude; resetting filter"));
+      return compassheading;
+    }
+    if (!CompassMath::magneticHeading(mx, my, mz, rollRad, pitchRad, magneticHeading) ||
+        !isfinite(config.declAngleRad) || !isfinite(caldata.compassOffset)) {
+      Serial.println(F("Compass: invalid heading; retaining last heading"));
+      return compassheading;
+    }
+    portENTER_CRITICAL(&compassHeadingMux);
+    lastMagneticHeading = magneticHeading;
+    haveMagneticHeading = true;
+    lastMagneticHeadingMs = now;
+    psi = CompassMath::trueHeading(magneticHeading, caldata.compassOffset, config.declAngleRad);
     compassheading = headingLowPass(psi);
+    portEXIT_CRITICAL(&compassHeadingMux);
     return compassheading;
 }

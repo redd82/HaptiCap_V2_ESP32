@@ -242,6 +242,10 @@ void webServerSetup(){
 
       if ((request->url() == "/settings/settings_form") && (request->method() == HTTP_POST))
       {
+          if (!tryLockTAK()) {
+            request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry settings update\" }");
+            return;
+          }
           if (DeserializationError::Ok == deserializeJson(configDoc, body))
           {
               JsonObject obj = configDoc.as<JsonObject>();
@@ -250,6 +254,7 @@ void webServerSetup(){
               // Re-apply NTP timezone offset immediately so clock updates without restart.
               configTime(config.timeZoneOffset * 3600L, 0, "pool.ntp.org", "time.nist.gov");
           }
+          unlockTAK();
           request->send(200, "application/json", "{ \"status\": 0 }");
       } else if ((request->url() == "/tak/config") && (request->method() == HTTP_POST))
       {
@@ -260,7 +265,13 @@ void webServerSetup(){
           }
 
           String message = "TAK settings saved";
-          if (!updateTAKConfigFromJson(takConfigDoc, message)) {
+          if (!tryLockTAK()) {
+            request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+            return;
+          }
+          bool ok = updateTAKConfigFromJson(takConfigDoc, message);
+          unlockTAK();
+          if (!ok) {
             request->send(400, "application/json", "{ \"message\": \"" + message + "\" }");
             return;
           }
@@ -275,7 +286,13 @@ void webServerSetup(){
           }
 
           String message = "TAK package data imported";
-          if (!importTAKPackageData(importDoc, message)) {
+          if (!tryLockTAK()) {
+            request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+            return;
+          }
+          bool ok = importTAKPackageData(importDoc, message);
+          unlockTAK();
+          if (!ok) {
             request->send(400, "application/json", "{ \"message\": \"" + message + "\" }");
             return;
           }
@@ -515,8 +532,13 @@ void webServerSetup(){
 
   webServer.on("/tak/config", HTTP_GET, [](AsyncWebServerRequest *request)
     {
+      if (!tryLockTAK()) {
+        request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+        return;
+      }
       JsonDocument takConfigDoc;
       getTAKConfig(takConfigDoc);
+      unlockTAK();
       String output;
       serializeJson(takConfigDoc, output);
       request->send(200, "application/json", output);
@@ -525,8 +547,13 @@ void webServerSetup(){
 
   webServer.on("/tak/status", HTTP_GET, [](AsyncWebServerRequest *request)
     {
+      if (!tryLockTAK()) {
+        request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+        return;
+      }
       JsonDocument takStatusDoc;
       getTAKStatus(takStatusDoc);
+      unlockTAK();
       String output;
       serializeJson(takStatusDoc, output);
       request->send(200, "application/json", output);
@@ -535,8 +562,13 @@ void webServerSetup(){
 
   webServer.on("/tak/cert-diagnostics", HTTP_GET, [](AsyncWebServerRequest *request)
     {
+      if (!tryLockTAK()) {
+        request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+        return;
+      }
       JsonDocument takCertDiagDoc;
       getTAKCertDiagnostics(takCertDiagDoc);
+      unlockTAK();
       String output;
       serializeJson(takCertDiagDoc, output);
       request->send(200, "application/json", output);
@@ -545,8 +577,13 @@ void webServerSetup(){
 
   webServer.on("/tak/connect", HTTP_POST, [](AsyncWebServerRequest *request)
     {
+      if (!tryLockTAK()) {
+        request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+        return;
+      }
       String message = "TAK connect requested";
       bool ok = requestTAKConnect(message);
+      unlockTAK();
       int statusCode = ok ? 202 : 400;
       request->send(statusCode, "application/json", "{ \"message\": \"" + message + "\" }");
     }
@@ -554,7 +591,12 @@ void webServerSetup(){
 
   webServer.on("/tak/disconnect", HTTP_POST, [](AsyncWebServerRequest *request)
     {
+      if (!tryLockTAK()) {
+        request->send(503, "application/json", "{ \"message\": \"TAK service busy; retry\" }");
+        return;
+      }
       disconnectTAK();
+      unlockTAK();
       request->send(200, "application/json", "{ \"message\": \"TAK disconnected\" }");
     }
   );
@@ -571,6 +613,10 @@ void webServerSetup(){
   webServer.on("/setNorth", HTTP_GET, [](AsyncWebServerRequest *request)
     {
       float newOffset = setCompassNorth();
+      if (!isfinite(newOffset)) {
+        request->send(503, "application/json", "{ \"message\": \"No valid compass reading\" }");
+        return;
+      }
       saveCalibrationDataToJSON();
       saveCalibrationData(LittleFS, (jsonDir + fileCalDataJSON).c_str(), caldata);
 

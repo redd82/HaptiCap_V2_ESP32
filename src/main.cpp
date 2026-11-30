@@ -237,12 +237,13 @@ static void smartDelay(unsigned long ms){
     while (Serial2.available()){
       if(debugSettings.debugGPS2Serial){
         while (Serial2.available() > 0 && debugSettings.debugGPS2Serial) {    
-          Serial.write(Serial2.read()); 
+          int value = Serial2.read();
+          Serial.write(value);
+          gps.encode(value);
         }
         while (Serial.available() > 0 && debugSettings.debugGPS2Serial) {    
           Serial2.write(Serial.read()); 
         }
-        gps.encode(Serial2.read());
       }else{
         gps.encode(Serial2.read());
       }
@@ -273,16 +274,29 @@ void wireScan(){
 }
 
 void updateSensorData(){
+  smartDelay(50);
   if (millis() > 5000 && gps.charsProcessed() < 10){
-      Serial.println(F("No GPS data received: check wiring"));
+      static unsigned long lastGpsWarning = 0;
+      if (millis() - lastGpsWarning >= 5000) {
+        Serial.println(F("No GPS data received: check wiring"));
+        lastGpsWarning = millis();
+      }
+      sensorData.nrOfSatellites = 0;
+      HapticFeedbackStop();
+      LedGuidanceStop();
+      saveSensorDataToJSON();
+  } else if (!gps.location.isValid() || gps.location.age() > 5000) {
+      sensorData.nrOfSatellites = 0;
+      HapticFeedbackStop();
+      LedGuidanceStop();
+      saveSensorDataToJSON();
   } else {
-    smartDelay(50);
     String temp;
     getGPSData();
     temp = TinyGPSPlus::cardinal(sensorData.compassHeading);
     temp.toCharArray(sensorData.compassCardinal,8);
+    sensorData.homeBaseBearing = coarse2waypoint(sensorData.homeBaseLat, sensorData.homeBaseLon);
     sensorData.relheadingHomeBase = CalcRelHeading(compassheading, sensorData.homeBaseBearing);
-    sensorData.homeBaseBearing = coarse2waypoint(sensorData.ownLat, sensorData.ownLon);
     sensorData.homeBaseDistance = distance2waypoint(sensorData.homeBaseLat, sensorData.homeBaseLon);
     temp = TinyGPSPlus::cardinal(sensorData.homeBaseBearing);
     temp.toCharArray(sensorData.homeBaseCardinal,8);
@@ -326,7 +340,7 @@ void getInitialReadings(){
   temp = TinyGPSPlus::cardinal(sensorData.homeBaseBearing);
   temp.toCharArray(sensorData.homeBaseCardinal,8);
   sensorData.wayPointBearing = coarse2waypoint(sensorData.wayPointLat, sensorData.wayPointLon);
-  sensorData.wayPointDistance = distance2waypoint(sensorData.wayPointLat, sensorData.wayPointLat);
+  sensorData.wayPointDistance = distance2waypoint(sensorData.wayPointLat, sensorData.wayPointLon);
   sensorData.relheading = CalcRelHeading(sensorData.compassHeading,sensorData.wayPointBearing);
   temp = TinyGPSPlus::cardinal(sensorData.wayPointBearing);
   temp.toCharArray(sensorData.wayPointCardinal,8);
@@ -440,19 +454,20 @@ void setup(){
   delay(1000);
   getInitialReadings();
   loadSensorData(LittleFS, (jsonDir + fileSensorDataJSON).c_str(), sensorData);
+  sensorData.nrOfSatellites = 0;
   readAllMapsFromJSON(LittleFS, (jsonDir + fileMapDataJSON).c_str());
   ElegantOTA.setAutoReboot(false);
   ElegantOTA.setAuth(config.deviceName, config.apPasswd);
   Serial.println("OTA Enabled!");
   webServerSetup();
   haptiCapReady();
-  if (config.takEnabled) {
-    String takBootMessage;
-    if (connectTAK(takBootMessage)) {
-      Serial.println(String("TAK auto-connect on boot: ") + takBootMessage);
-    } else {
-      Serial.println(String("TAK auto-connect on boot failed: ") + takBootMessage);
-    }
+  if (config.takEnabled && tryLockTAK()) {
+    requestTAKAutoConnect();
+    unlockTAK();
+    Serial.println(F("TAK auto-connect scheduled"));
+  }
+  if (!startTAKService()) {
+    Serial.println(F("TAK service unavailable"));
   }
 }
 
@@ -463,11 +478,12 @@ void loop(){
     if (timer0 != NULL) timerStop(timer0);
     if (timer1 != NULL) timerStop(timer1);
     if (timer2 != NULL) timerStop(timer2);
-    calibrateCompass();
+    bool calibrationSucceeded = calibrateCompass();
     if (timer0 != NULL) timerStart(timer0);
     if (timer1 != NULL) timerStart(timer1);
     if (timer2 != NULL) timerStart(timer2);
-    Serial.println(F("Runtime compass calibration completed."));
+    Serial.println(calibrationSucceeded ? F("Runtime compass calibration completed.")
+                                        : F("Runtime compass calibration failed."));
   }
 
   if(debugSettings.debugGPS2Serial){

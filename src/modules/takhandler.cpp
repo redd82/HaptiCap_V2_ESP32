@@ -11,8 +11,13 @@
 #include <time.h>
 #include <math.h>
 #include <TinyGPSPlus.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "filehandler.h"
+#include "utctime.h"
+#include "takretry.h"
 
 extern Config config;
 extern TinyGPSPlus gps;
@@ -43,6 +48,7 @@ uint32_t takCotTxFailCount = 0;
 
 // Reconnection runtime state
 unsigned long takLastDisconnectMs = 0;       // millis() when connection was lost; 0 = not in reconnect cycle
+bool takReconnectActive = false;
 uint32_t takReconnectAttempts = 0;           // Attempts in the current disconnect cycle
 unsigned long takReconnectCurrentDelayMs = 0;// Backoff delay currently in effect
 unsigned long takReconnectNextAttemptMs = 0; // When to fire the next attempt
@@ -53,10 +59,13 @@ uint32_t takReconnectTotalAttempts = 0;      // Cumulative attempts across sessi
 uint32_t takReconnectTotalSuccesses = 0;     // Cumulative successes across sessions (persisted)
 bool takManualConnectRequested = false;      // Manual connect queued from web UI
 bool takManualConnectInProgress = false;     // Manual connect currently being processed in loop context
+SemaphoreHandle_t takMutex = nullptr;
+portMUX_TYPE takSensorMux = portMUX_INITIALIZER_UNLOCKED;
+SensorData takSensorSnapshot;
+bool takServiceStarted = false;
 
 constexpr unsigned long kTakCotIntervalMs = 5000;
 constexpr unsigned long kTakCotStaleSeconds = 120;
-constexpr uint32_t kTakReconnectMaxAttemptsPerCycle = 3;
 
 struct PemCheckResult {
   bool ok;
@@ -522,7 +531,16 @@ void normalizeTakConfig() {
   if (config.takReconnectMaxDelayMs < config.takReconnectInitialDelayMs) {
     config.takReconnectMaxDelayMs = config.takReconnectInitialDelayMs;
   }
-  if (config.takReconnectBackoffMultiplier <= 1.0f) {
+  if (config.takReconnectInitialDelayMs > INT32_MAX) {
+    config.takReconnectInitialDelayMs = INT32_MAX;
+  }
+  if (config.takReconnectMaxDelayMs > INT32_MAX) {
+    config.takReconnectMaxDelayMs = INT32_MAX;
+  }
+  if (config.takReconnectMaxDurationMs > INT32_MAX) {
+    config.takReconnectMaxDurationMs = INT32_MAX;
+  }
+  if (!isfinite(config.takReconnectBackoffMultiplier) || config.takReconnectBackoffMultiplier <= 1.0f) {
     config.takReconnectBackoffMultiplier = 1.5f;
   }
 
@@ -553,6 +571,11 @@ bool loadClientCredentialsIfAvailable() {
   PemCheckResult keyCheck = validatePrivateKeyPem(takLoadedClientKeyPem);
   if (!keyCheck.ok) {
     takLastMessage = "Client private key PEM invalid: " + keyCheck.details;
+    return false;
+  }
+  PemCheckResult pairCheck = validateCertKeyPair(takLoadedClientCertPem, takLoadedClientKeyPem);
+  if (!pairCheck.ok) {
+    takLastMessage = "Client certificate and key do not match: " + pairCheck.details;
     return false;
   }
 
@@ -636,6 +659,7 @@ void loadTakMetrics() {
 }
 
 void resetReconnectState() {
+  takReconnectActive = false;
   takLastDisconnectMs = 0;
   takReconnectAttempts = 0;
   takReconnectCurrentDelayMs = 0;
@@ -645,10 +669,11 @@ void resetReconnectState() {
 }
 
 void noteTakDisconnected() {
-  if (takLastDisconnectMs != 0) {
+  if (takReconnectActive) {
     return;  // Already tracking this disconnect event
   }
   unsigned long nowMs = millis();
+  takReconnectActive = true;
   takLastDisconnectMs = nowMs;
   takReconnectAttempts = 0;
   takReconnectCurrentDelayMs = config.takReconnectInitialDelayMs;
@@ -660,20 +685,12 @@ void noteTakDisconnected() {
 bool shouldAttemptReconnect() {
   if (!config.takReconnectEnabled) return false;
   if (takConnected) return false;
-  if (takLastDisconnectMs == 0) return false;  // Not in a reconnect cycle
+  if (!takReconnectActive) return false;
   if (WiFi.status() != WL_CONNECTED) return false;
   if (takReconnectGivenUp) return false;
 
-  if (takReconnectAttempts >= kTakReconnectMaxAttemptsPerCycle) {
-    takReconnectGivenUp = true;
-    takLastMessage = "TAK reconnect: giving up after " + String(kTakReconnectMaxAttemptsPerCycle) + " attempts";
-    saveTakMetrics();
-    return false;
-  }
-
   unsigned long nowMs = millis();
-  if (config.takReconnectMaxDurationMs > 0 &&
-      (nowMs - takLastDisconnectMs) > config.takReconnectMaxDurationMs) {
+  if (TakRetry::expired(nowMs, takLastDisconnectMs, config.takReconnectMaxDurationMs)) {
     takReconnectGivenUp = true;
     takLastMessage = "TAK reconnect: giving up after " +
                      String(config.takReconnectMaxDurationMs / 60000) + " min";
@@ -681,7 +698,7 @@ bool shouldAttemptReconnect() {
     return false;
   }
 
-  return (nowMs >= takReconnectNextAttemptMs);
+  return TakRetry::due(nowMs, takReconnectNextAttemptMs);
 }
 
 void attemptTakReconnect() {
@@ -693,15 +710,18 @@ void attemptTakReconnect() {
     resetReconnectState();
     saveTakMetrics();
   } else {
+    bool newCycle = !takReconnectActive;
+    if (newCycle) {
+      noteTakDisconnected();
+    }
     takReconnectAttempts++;
     takReconnectLastReason = msg;
     // Advance backoff: multiply current delay, cap at max
-    unsigned long nextDelay = (unsigned long)((float)takReconnectCurrentDelayMs *
-                                              config.takReconnectBackoffMultiplier);
-    if (nextDelay > config.takReconnectMaxDelayMs || nextDelay <= takReconnectCurrentDelayMs) {
-      nextDelay = config.takReconnectMaxDelayMs;
+    if (!newCycle) {
+      takReconnectCurrentDelayMs = TakRetry::nextDelay(takReconnectCurrentDelayMs,
+                                                       config.takReconnectMaxDelayMs,
+                                                       config.takReconnectBackoffMultiplier);
     }
-    takReconnectCurrentDelayMs = nextDelay;
     takReconnectNextAttemptMs = millis() + takReconnectCurrentDelayMs;
     saveTakMetrics();
   }
@@ -722,6 +742,24 @@ void setupTAK() {
   ensureTakDirectories();
   normalizeTakConfig();
   loadTakMetrics();
+  takMutex = xSemaphoreCreateMutex();
+  if (!takMutex) {
+    Serial.println(F("TAK: failed to create service mutex"));
+  }
+}
+
+void requestTAKAutoConnect() {
+  if (!config.takEnabled || !config.takConfigured) return;
+  takManualConnectRequested = true;
+  takLastMessage = "TAK auto-connect scheduled";
+}
+
+bool tryLockTAK() {
+  return takMutex && xSemaphoreTake(takMutex, 0) == pdTRUE;
+}
+
+void unlockTAK() {
+  xSemaphoreGive(takMutex);
 }
 
 void getTAKConfig(JsonDocument &doc) {
@@ -755,7 +793,6 @@ void getTAKConfig(JsonDocument &doc) {
 
 void getTAKStatus(JsonDocument &doc) {
   refreshTakFileCache();
-  takConnected = takClient->connected();
   bool manualConnecting = takManualConnectRequested || takManualConnectInProgress;
   doc["connected"] = takConnected;
   doc["connecting"] = (!takConnected && manualConnecting);
@@ -778,15 +815,15 @@ void getTAKStatus(JsonDocument &doc) {
   // Reconnection metrics
   unsigned long nowMs = millis();
   doc["reconnectEnabled"] = config.takReconnectEnabled;
-  doc["reconnecting"] = (takLastDisconnectMs > 0 && !takConnected && !takReconnectGivenUp);
+  doc["reconnecting"] = (takReconnectActive && !takConnected && !takReconnectGivenUp);
   doc["reconnectGivenUp"] = takReconnectGivenUp;
   doc["reconnectAttempts"] = takReconnectAttempts;
   doc["reconnectTotalAttempts"] = takReconnectTotalAttempts;
   doc["reconnectTotalSuccesses"] = takReconnectTotalSuccesses;
   doc["reconnectLastReason"] = takReconnectLastReason;
-  doc["timeSinceDisconnectMs"] = takLastDisconnectMs > 0 ? (nowMs - takLastDisconnectMs) : 0;
-  doc["nextReconnectInMs"] = (takReconnectNextAttemptMs > nowMs && !takConnected)
-                               ? (takReconnectNextAttemptMs - nowMs) : 0;
+  doc["timeSinceDisconnectMs"] = takReconnectActive ? (nowMs - takLastDisconnectMs) : 0;
+  const int32_t remaining = static_cast<int32_t>(takReconnectNextAttemptMs - nowMs);
+  doc["nextReconnectInMs"] = (remaining > 0 && !takConnected) ? remaining : 0;
 }
 
 void getTAKCertDiagnostics(JsonDocument &doc) {
@@ -980,6 +1017,7 @@ bool requestTAKConnect(String &message) {
     return true;
   }
 
+  resetReconnectState();
   takManualConnectRequested = true;
   takManualConnectInProgress = false;
   takReconnectGivenUp = false;
@@ -1119,30 +1157,14 @@ bool connectTAK(String &message) {
     return true;
   }
 
-  // mbedTLS cert chain validation requires a valid system clock.
-  // If NTP hasn't synced yet, fall back to GPS time when a fix is available.
-  if (config.takSSL && config.takVerifyCert) {
+  // GPS time is copied to the system clock by the main loop, not this task.
+  if (config.takSSL && (config.takVerifyCert || config.takUseClientCert)) {
     time_t now = time(nullptr);
-    if (now < 1577836800L) {  // < Jan 1 2020 = definitely not synced
-      if (gps.date.isValid() && gps.time.isValid() && gps.date.year() > 2000) {
-        struct tm t = {};
-        t.tm_year  = gps.date.year() - 1900;
-        t.tm_mon   = gps.date.month() - 1;
-        t.tm_mday  = gps.date.day();
-        t.tm_hour  = gps.time.hour();
-        t.tm_min   = gps.time.minute();
-        t.tm_sec   = gps.time.second();
-        t.tm_isdst = 0;
-        time_t epochUtc = mktime(&t);
-        struct timeval tv = { epochUtc, 0 };
-        settimeofday(&tv, nullptr);
-        Serial.printf("TAK: set system time from GPS: %s", ctime(&epochUtc));
-      } else {
-        message = "TAK TLS blocked: system clock not synced and no GPS time available";
-        takLastMessage = message;
-        takConnected = false;
-        return false;
-      }
+    if (now < 1577836800L) {
+      message = "TAK TLS blocked: system clock not synced and no GPS time available";
+      takLastMessage = message;
+      takConnected = false;
+      return false;
     }
   }
 
@@ -1156,65 +1178,18 @@ bool connectTAK(String &message) {
     }
 
     const char *tlsServerName = strlen(config.takTLSServerName) > 0 ? config.takTLSServerName : config.takServer;
-    const char *caPem = (config.takVerifyCert && takLoadedCaPem.length() > 0) ? takLoadedCaPem.c_str() : nullptr;
+    const char *caPem = ((config.takVerifyCert || config.takUseClientCert) && takLoadedCaPem.length() > 0) ? takLoadedCaPem.c_str() : nullptr;
     const char *clientCert = (config.takUseClientCert && takLoadedClientCertPem.length() > 0) ? takLoadedClientCertPem.c_str() : nullptr;
     const char *clientKey = (config.takUseClientCert && takLoadedClientKeyPem.length() > 0) ? takLoadedClientKeyPem.c_str() : nullptr;
 
-    constexpr int maxAttempts = 3;
-    constexpr int minAttemptsBeforeFail = 3;
-    constexpr unsigned long retryDelayMs = 3000;
-    int lastErrCode = 0;
-    char lastErrBuf[192] = {0};
-    String attemptLog = "";
-    bool fatalError = false;
-
-    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-      const char *sniForAttempt = tlsServerName;
-
-      // Do NOT call stop() here before connect() – configureTakClient() already stopped the
-      // client, and after each failed connect() the WiFiClientSecure has internally freed its
-      // ssl_client.  Calling stop() a second time before the next connect() invokes
-      // WiFiClient::stop() on an already-closed socket, which corrupts the heap allocator's
-      // block-list sentinel (producing "Bad head ... Expected 0xabba1234").
-      connected = takSecureClient.connect(serverIp, config.takPort, sniForAttempt, caPem, clientCert, clientKey);
-      if (connected) {
-        if (attempt > 1) {
-          message = "TAK connection established on attempt " + String(attempt) +
-                    " (SNI=" + String(sniForAttempt) + ")";
-          takLastMessage = message;
-        }
-        break;
-      }
-
-      // Capture the error before stop() potentially clears it.
-      memset(lastErrBuf, 0, sizeof(lastErrBuf));
-      lastErrCode = takSecureClient.lastError(lastErrBuf, sizeof(lastErrBuf));
-      if (attemptLog.length() > 0) {
-        attemptLog += "; ";
-      }
-      attemptLog += "#" + String(attempt) + "=" + String(lastErrCode) +
-                    "[sni=" + String(sniForAttempt) + "]";
-
-      fatalError = isFatalTlsError(lastErrCode);
-      if (fatalError) {
-        attemptLog += "(fatal)";
-      }
-
-      // Always clean up the failed TLS context before deciding whether to retry.
-      takSecureClient.stop();
-
-      if (fatalError && attempt >= minAttemptsBeforeFail) {
-        break;
-      }
-
-      // Clean up after the failed attempt, then wait before retrying.
-      if (attempt < maxAttempts) {
-        delay(retryDelayMs);
-      }
-    }
-
-    if (!connected && attemptLog.length() > 0) {
-      message = "TAK TLS connect failed (" + String(lastErrCode) + "): " + String(lastErrBuf) + " | attempts: " + attemptLog;
+    connected = takSecureClient.connect(serverIp, config.takPort, tlsServerName,
+                                        caPem, clientCert, clientKey);
+    if (!connected) {
+      char lastErrBuf[192] = {0};
+      int lastErrCode = takSecureClient.lastError(lastErrBuf, sizeof(lastErrBuf));
+      message = "TAK TLS connect failed (" + String(lastErrCode) + "): " +
+                String(lastErrBuf) + " | SNI=" + String(tlsServerName);
+      if (isFatalTlsError(lastErrCode)) message += " (fatal configuration error)";
       takLastMessage = message;
       takConnected = false;
       return false;
@@ -1248,7 +1223,7 @@ void disconnectTAK(const String &reason) {
   resetReconnectState();  // Manual disconnect: suppress auto-reconnect
 }
 
-void serviceTAK(const SensorData &sensorData) {
+static void serviceTAKInternal(const SensorData &sensorData) {
   if (!config.takEnabled || !config.takConfigured) {
     return;
   }
@@ -1259,7 +1234,7 @@ void serviceTAK(const SensorData &sensorData) {
   wl_status_t currentWifiStatus = (wl_status_t)WiFi.status();
   if (config.takReconnectOnWifiReconnect &&
       currentWifiStatus == WL_CONNECTED && takPrevWifiStatus != WL_CONNECTED &&
-      !takConnected && takLastDisconnectMs > 0 && !takReconnectGivenUp) {
+      !takConnected && takReconnectActive && !takReconnectGivenUp) {
     // WiFi just came back up; schedule an immediate TAK reconnection attempt
     takReconnectNextAttemptMs = nowMs;
   }
@@ -1326,4 +1301,46 @@ void serviceTAK(const SensorData &sensorData) {
       noteTakDisconnected();
     }
   }
+}
+
+static void takServiceTask(void *) {
+  for (;;) {
+    SensorData snapshot;
+    portENTER_CRITICAL(&takSensorMux);
+    snapshot = takSensorSnapshot;
+    portEXIT_CRITICAL(&takSensorMux);
+    if (xSemaphoreTake(takMutex, portMAX_DELAY) == pdTRUE) {
+      serviceTAKInternal(snapshot);
+      xSemaphoreGive(takMutex);
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+bool startTAKService() {
+  if (!takMutex) return false;
+  if (takServiceStarted) return true;
+  if (xTaskCreate(takServiceTask, "TAK", 8192, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println(F("TAK: failed to start service task"));
+    return false;
+  }
+  takServiceStarted = true;
+  return true;
+}
+
+void serviceTAK(const SensorData &sensorData) {
+  if (time(nullptr) < 1577836800L && gps.date.isValid() && gps.time.isValid() &&
+      gps.date.age() < 5000 && gps.time.age() < 5000 && gps.date.year() >= 2020) {
+    int64_t epoch;
+    if (UtcTime::epoch(gps.date.year(), gps.date.month(), gps.date.day(),
+                       gps.time.hour(), gps.time.minute(), gps.time.second(), epoch) &&
+        epoch >= 1577836800LL) {
+      struct timeval tv = {static_cast<time_t>(epoch), 0};
+      settimeofday(&tv, nullptr);
+      Serial.println(F("TAK: system clock set from GPS UTC"));
+    }
+  }
+  portENTER_CRITICAL(&takSensorMux);
+  takSensorSnapshot = sensorData;
+  portEXIT_CRITICAL(&takSensorMux);
 }
